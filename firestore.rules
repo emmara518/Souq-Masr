@@ -1,0 +1,71 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isDelivery() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'delivery';
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      
+      allow create: if isSignedIn() && request.auth.uid == userId 
+                    && incoming().keys().hasAll(['role', 'full_name']) 
+                    && (incoming().role == 'customer' || isAdmin()); // Can't create admin/delivery yourself unless already admin
+
+      allow update: if isSignedIn() && (request.auth.uid == userId || isAdmin())
+                    && (
+                      isAdmin() || // Admins can update anything
+                      (request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['full_name', 'phone'])) // Users can only update their name and phone
+                    );
+    }
+
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /products/{productId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /orders/{orderId} {
+      // Customer can read their own, Admin can read all, Delivery can read assigned or pending (we just check role)
+      allow get: if isSignedIn() && (existing().customer_id == request.auth.uid || isAdmin() || isDelivery());
+      allow list: if isSignedIn() && (existing().customer_id == request.auth.uid || isAdmin() || isDelivery());
+
+      allow create: if isSignedIn() && incoming().customer_id == request.auth.uid;
+      
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        (existing().customer_id == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status']) && incoming().status == 'cancelled') || // User can cancel
+        (isDelivery() && incoming().diff(existing()).affectedKeys().hasOnly(['status']) && (incoming().status == 'delivered' || incoming().status == 'on_way')) // Delivery updates status
+      );
+    }
+  }
+}
